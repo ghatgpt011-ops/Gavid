@@ -60,6 +60,7 @@ DEFAULT_TARGET_TEXTS = [
 
 userbot_data = {
     "enabled_accounts": [],
+    "account_owners": {},
     "owners": [],
     "spam_texts": [],
     "spam_delay": 0.2,
@@ -93,10 +94,11 @@ HELP_TEXT = """𝙈𝙀𝙉𝙐 / 𝙃𝙀𝙇𝙋 🔥
 `stopspam`
 
 𝙏𝙖𝙧𝙜𝙚𝙩 : 🎯
-`targed` (reply on user)
+`targed`
 `deltarged` [number]
 `listtarged`
-`adtext` (reply on .txt file)
+`adtext`
+`cleartargettexts`
 `setemoji` [emoji]
 `tofan` [count] [delay]
 `stoptofan`
@@ -169,6 +171,48 @@ def set_userbot_for_acc(acc_key: str, state: bool) -> None:
     else:
         cur = [x for x in cur if x != k]
     userbot_data["enabled_accounts"] = cur
+
+
+def get_acc_owners_list(acc_key: str) -> list[int]:
+    k = norm_key(acc_key)
+    acc_owners_map = userbot_data.get("account_owners")
+    if not isinstance(acc_owners_map, dict):
+        acc_owners_map = {}
+        userbot_data["account_owners"] = acc_owners_map
+    raw = acc_owners_map.get(k)
+    if not isinstance(raw, list):
+        raw = []
+        acc_owners_map[k] = raw
+    cleaned = []
+    for x in raw:
+        try:
+            uid = int(x)
+            if uid > 0 and uid not in cleaned:
+                cleaned.append(uid)
+        except (ValueError, TypeError):
+            pass
+    acc_owners_map[k] = cleaned
+    return cleaned
+
+
+def add_acc_owner(acc_key: str, uid: int) -> None:
+    k = norm_key(acc_key)
+    if not k or int(uid or 0) <= 0:
+        return
+    lst = get_acc_owners_list(k)
+    if int(uid) not in lst:
+        lst.append(int(uid))
+
+
+def remove_acc_owner(acc_key: str, uid: int) -> bool:
+    k = norm_key(acc_key)
+    if not k or int(uid or 0) <= 0:
+        return False
+    lst = get_acc_owners_list(k)
+    if int(uid) in lst:
+        lst.remove(int(uid))
+        return True
+    return False
 
 
 def normalize_phone(p: str) -> str:
@@ -335,8 +379,10 @@ def load_userbot_disk() -> None:
             for k, v in d.items():
                 if k in userbot_data:
                     userbot_data[k] = v
-            if not isinstance(userbot_data.get("target_texts"), list) or not userbot_data["target_texts"]:
+            if not isinstance(userbot_data.get("target_texts"), list):
                 userbot_data["target_texts"] = list(DEFAULT_TARGET_TEXTS)
+            if not isinstance(userbot_data.get("account_owners"), dict):
+                userbot_data["account_owners"] = {}
     except Exception:
         pass
 
@@ -555,13 +601,14 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
         except Exception:
             my_id = None
 
-        owners = set(int(x) for x in (userbot_data.get("owners") or []) if str(x).isdigit())
+        acc_owners = set(get_acc_owners_list(acc_key))
+        authorized_ids = set(acc_owners)
         if my_id is not None:
-            owners.add(my_id)
+            authorized_ids.add(my_id)
 
-        is_auth = is_out or (sender_id is not None and int(sender_id) in owners)
+        is_cmd_authorized = (sender_id is not None and int(sender_id) in authorized_ids)
 
-        if sender_id is not None and not is_out and int(sender_id) not in owners:
+        if sender_id is not None and int(sender_id) not in authorized_ids:
             if int(sender_id) in userbot_data.get("friends", []) and userbot_data.get("friend_texts"):
                 try:
                     await event.reply(random.choice(userbot_data["friend_texts"]))
@@ -585,7 +632,7 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
                 except Exception:
                     pass
 
-        if not is_auth or not text:
+        if not is_cmd_authorized or not text:
             return
 
         async def get_replied_uid():
@@ -608,7 +655,7 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
         if lower == "stats":
             await event.reply(
                 f"📊 **STATS**\n"
-                f"👥 **Owners:** {len(userbot_data['owners'])}\n"
+                f"👑 **Owners:** {len(acc_owners)}\n"
                 f"🎯 **Targets:** {len(userbot_data['targets'])}\n"
                 f"📝 **Target Texts:** {len(userbot_data['target_texts'])}\n"
                 f"💞 **Friends:** {len(userbot_data['friends'])}\n"
@@ -620,18 +667,25 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
 
         if lower == "adtext":
             if not event.is_reply:
-                await event.reply("⚠️ **روی یک فایل .txt ریپلای بزنید و `adtext` بفرستید.**")
+                await event.reply("⚠️ **Reply to a `.txt` file and send `adtext`.**")
                 return
             lines = await _extract_txt_lines_from_reply(c, event)
             if not lines:
-                await event.reply("⚠️ **خطی در فایل متنی پیدا نشد یا فایل قابل خواندن نبود.**")
+                await event.reply("⚠️ **No lines found in the text file.**")
                 return
             if not isinstance(userbot_data.get("target_texts"), list):
                 userbot_data["target_texts"] = []
             userbot_data["target_texts"].extend(lines)
             save_userbot_disk()
             add_log(f"adtext added {len(lines)} lines on {acc_label(acc_key)}")
-            await event.reply(f"✅ **{len(lines)} جمله به لیست پیام‌های تارگت اضافه شد.** (مجموع: {len(userbot_data['target_texts'])})")
+            await event.reply(f"✅ **Added {len(lines)} target lines.** (Total: {len(userbot_data['target_texts'])})")
+            return
+
+        if lower == "cleartargettexts":
+            userbot_data["target_texts"] = []
+            save_userbot_disk()
+            add_log(f"Cleared all target texts on {acc_label(acc_key)}")
+            await event.reply("🧹 **All target texts (including `.txt` lines) have been cleared.**")
             return
 
         if lower.startswith("addspam"):
@@ -761,7 +815,7 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
             elif tid:
                 await event.reply("🎯 **Target already in list.**")
             else:
-                await event.reply("⚠️ **روی پیام شخص ریپلای بزنید.**")
+                await event.reply("⚠️ **Reply to a user's message.**")
             return
 
         if lower.startswith("deltarged"):
@@ -784,14 +838,17 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
             if len(parts) >= 2 and parts[1].strip():
                 userbot_data["current_emoji"] = parts[1].strip()
                 save_userbot_disk()
-                await event.reply(f"✅ **Emoji:** {userbot_data['current_emoji']}")
+                await event.reply(f"✅ **Emoji set to:** {userbot_data['current_emoji']}")
             return
 
         if lower.startswith("tofan"):
             if not userbot_data.get("targets"):
-                await event.reply("⚠️ **ابتدا با `targed` روی پیام فرد ریپلای بزنید.**")
+                await event.reply("⚠️ **Add a target first using `targed` on a reply.**")
                 return
-            t_texts = userbot_data.get("target_texts") or DEFAULT_TARGET_TEXTS
+            t_texts = userbot_data.get("target_texts") or []
+            if not t_texts:
+                await event.reply("⚠️ **Target text list is empty. Add texts with `adtext`.**")
+                return
             parts = text.split()
             cnt = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 10
             dly = float(parts[2]) if len(parts) >= 3 and parts[2].replace(".", "", 1).isdigit() else 0.1
@@ -918,14 +975,26 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
 
         if lower in ["addowner", "addowmer"]:
             tid = await get_replied_uid()
-            if tid and tid not in userbot_data["owners"]:
-                userbot_data["owners"].append(tid)
+            if tid:
+                add_acc_owner(acc_key, int(tid))
                 save_userbot_disk()
-                await event.reply(f"👑 **Owner added:** `{tid}`")
+                await event.reply(f"👑 **Owner added for this account:** `{tid}`")
+            else:
+                await event.reply("⚠️ **Reply to a user's message to add as owner.**")
+            return
+
+        if lower == "ownerremove":
+            tid = await get_replied_uid()
+            if tid and remove_acc_owner(acc_key, int(tid)):
+                save_userbot_disk()
+                await event.reply(f"🗑️ **Owner removed:** `{tid}`")
+            else:
+                await event.reply("⚠️ **Reply to an owner's message to remove.**")
             return
 
         if lower == "listowner":
-            await event.reply("👨‍💻 **Owners:**\n" + ("\n".join(map(str, userbot_data["owners"])) or "Empty"))
+            cur_owners = get_acc_owners_list(acc_key)
+            await event.reply("👨‍💻 **Account Owners:**\n" + ("\n".join(map(str, cur_owners)) or "Empty"))
             return
 
 
@@ -1015,8 +1084,6 @@ async def restore_all_sessions():
                     me = await c.get_me()
                     if me:
                         a["name"] = f"{me.first_name or ''} {me.last_name or ''}".strip() or a.get("phone") or k
-                        if int(me.id) not in userbot_data["owners"]:
-                            userbot_data["owners"].append(int(me.id))
                     a["kicked"] = False
                     add_log(f"Restored account: {a.get('name')} ({a.get('phone')})")
             except Exception as e:
@@ -1130,9 +1197,6 @@ async def do_verify_code(code: str, password: str = ""):
             or getattr(me, "username", "")
             or phone
         )
-        if me and int(me.id) not in userbot_data["owners"]:
-            userbot_data["owners"].append(int(me.id))
-            save_userbot_disk()
 
         for a in accounts:
             if a.get("key") == acc_key:
@@ -1589,6 +1653,8 @@ def api_del_account():
         clients.pop(rkey, None)
         pending_auth.pop(rkey, None)
         set_userbot_for_acc(rkey, False)
+        if isinstance(userbot_data.get("account_owners"), dict):
+            userbot_data["account_owners"].pop(rkey, None)
         save_userbot_disk()
         jobs[:] = [j for j in jobs if j.get("acc_key") != rkey]
         save_state_disk()
