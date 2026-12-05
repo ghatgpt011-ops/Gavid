@@ -22,7 +22,8 @@ from telethon.errors import (
 )
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import SendReactionRequest
-from telethon.tl.types import ReactionEmoji
+from telethon.tl.functions.users import GetUsersRequest
+from telethon.tl.types import InputPeerUser, ReactionEmoji
 
 API_ID = int(os.environ.get("TG_API_ID") or 28039994)
 API_HASH = (os.environ.get("TG_API_HASH") or "00877cdcd706564a4de6abf7f7d64349").strip()
@@ -406,7 +407,7 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
         text = (event.raw_text or "").strip()
         lower = text.lower()
 
-        # ---------- 1) سیستم پاسخگو (فقط در مقصد مشخص‌شده و فقط برای کاربر شناسایی‌شده) ----------
+        # ---------- 1) پاسخگو (بدون توقف خودکار تا وقتی خودت متوقف/حذف کنی) ----------
         if not userbot_data.get("enabled") and not is_out and sender_id is not None:
             for r in list(responders):
                 if not r.get("active"):
@@ -417,34 +418,30 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
                 if dest_peer is None or str(chat_id) != str(dest_peer):
                     continue
 
-                max_cnt = min(10, max(1, int(r.get("max_count") or 10)))
-                sent_cnt = int(r.get("sent_count") or 0)
-                if sent_cnt >= max_cnt:
-                    continue
-
                 r_texts = r.get("texts") or []
                 if not r_texts:
                     continue
 
+                burst_cnt = min(5, max(1, int(r.get("burst_count") or 1)))
                 delay_sec = max(0.001, float(r.get("delay_sec") or 0.001))
 
-                async def fire_responder(resp_obj, msg_obj, d_sec, t_list, m_cap):
+                async def fire_responder_burst(resp_obj, msg_obj, d_sec, t_list, b_cnt):
                     await asyncio.sleep(d_sec)
                     if not resp_obj.get("active"):
                         return
-                    cur_s = int(resp_obj.get("sent_count") or 0)
-                    if cur_s >= m_cap:
-                        return
-                    idx = int(resp_obj.get("m_idx") or 0) % len(t_list)
-                    resp_obj["m_idx"] = int(resp_obj.get("m_idx") or 0) + 1
-                    resp_obj["sent_count"] = cur_s + 1
-                    try:
-                        await c.send_message(msg_obj.chat_id, str(t_list[idx]), reply_to=msg_obj.id)
-                        save_state_disk()
-                    except Exception:
-                        pass
+                    for _ in range(b_cnt):
+                        if not resp_obj.get("active"):
+                            break
+                        idx = int(resp_obj.get("m_idx") or 0) % len(t_list)
+                        resp_obj["m_idx"] = int(resp_obj.get("m_idx") or 0) + 1
+                        resp_obj["sent_count"] = int(resp_obj.get("sent_count") or 0) + 1
+                        try:
+                            await c.send_message(msg_obj.chat_id, str(t_list[idx]), reply_to=msg_obj.id)
+                        except Exception:
+                            pass
+                    save_state_disk()
 
-                asyncio.create_task(fire_responder(r, event, delay_sec, r_texts, max_cnt))
+                asyncio.create_task(fire_responder_burst(r, event, delay_sec, r_texts, burst_cnt))
 
         # ---------- 2) حالت روشن بودن ربات (سلف‌بات روی اکانت) ----------
         if not userbot_data.get("enabled"):
@@ -885,7 +882,9 @@ async def do_send_code(raw_phone: str):
         acc_obj["kicked"] = False
 
     try:
-        c = await get_or_connect_client(acc_key, "", force_reconnect=True)
+        # یک کلاینت تمیز فقط برای فرایند لاگین این شماره بساز تا با سشن‌های قبلی تداخل نکند
+        c = build_tg_client("")
+        await c.connect()
         sent = await c.send_code_request(phone)
         code_type = type(getattr(sent, "type", None)).__name__
         pending_auth[acc_key] = {
@@ -893,7 +892,10 @@ async def do_send_code(raw_phone: str):
             "phone_code_hash": sent.phone_code_hash,
             "client": c,
         }
-        auth_status = f"کد ({code_type}) به {phone} ارسال شد؛ کد را وارد کنید."
+        if code_type == "SentCodeTypeApp":
+            auth_status = f"کد ({code_type}) به {phone} ارسال شد (در اپ تلگرام چک کنید؛ اگر نیامد از لینک پیام/یوزرنیم یا API شخصی استفاده کنید)."
+        else:
+            auth_status = f"کد ({code_type}) به {phone} ارسال شد؛ کد را وارد کنید."
         add_log(auth_status)
         return {"ok": True, "msg": auth_status, "phone": phone, "active_acc_key": acc_key}
     except PhoneNumberInvalidError:
@@ -983,6 +985,44 @@ async def do_verify_code(code: str, password: str = ""):
         return {"ok": False, "msg": auth_status}
 
 
+async def _resolve_user_by_numeric_id(c: TelegramClient, uid: int):
+    # 1) تلاش مستقیم
+    try:
+        ent = await c.get_entity(uid)
+        if ent is not None:
+            return ent
+    except Exception:
+        pass
+
+    # 2) جست‌وجو در دیالوگ‌ها و پیام‌های چت‌ها برای پر شدن کش access_hash
+    try:
+        dialogs = await c.get_dialogs(limit=100)
+        for d in dialogs:
+            if int(getattr(d, "id", 0) or 0) == uid and d.entity is not None:
+                return d.entity
+        for d in dialogs[:40]:
+            async for m in c.iter_messages(d.entity, limit=25):
+                if int(getattr(m, "sender_id", 0) or 0) == uid:
+                    if getattr(m, "sender", None) is not None:
+                        return m.sender
+                    try:
+                        return await c.get_entity(uid)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    # 3) تلاش با GetUsersRequest
+    try:
+        res = await c(GetUsersRequest([InputPeerUser(uid, 0)]))
+        if res:
+            return res[0]
+    except Exception:
+        pass
+
+    return None
+
+
 async def do_identify_user(query_raw: str, acc_key: str = ""):
     target_key = resolve_acc_key(acc_key)
     if not target_key or not await is_acc_logged_in(target_key):
@@ -1005,22 +1045,40 @@ async def do_identify_user(query_raw: str, acc_key: str = ""):
             if msg is None or not getattr(msg, "sender_id", None):
                 return {"ok": False, "msg": "کاربر فرستنده پیام در این لینک پیدا نشد."}
             uid = int(msg.sender_id)
-            u_ent = await c.get_entity(uid)
-            uname = f"{getattr(u_ent, 'first_name', '') or ''} {getattr(u_ent, 'last_name', '') or ''}".strip() or getattr(u_ent, "username", "") or str(uid)
+            u_ent = getattr(msg, "sender", None) or await _resolve_user_by_numeric_id(c, uid)
+            uname = (
+                f"{getattr(u_ent, 'first_name', '') or ''} {getattr(u_ent, 'last_name', '') or ''}".strip()
+                or getattr(u_ent, "username", "")
+                or str(uid)
+            )
             return {"ok": True, "user_id": uid, "user_name": uname, "msg": f"کاربر شناسایی شد: {uname} ({uid})"}
 
         if raw.lstrip("-").isdigit():
             uid = int(raw)
-            u_ent = await c.get_entity(uid)
-            uname = f"{getattr(u_ent, 'first_name', '') or ''} {getattr(u_ent, 'last_name', '') or ''}".strip() or getattr(u_ent, "username", "") or str(uid)
-            return {"ok": True, "user_id": int(getattr(u_ent, "id", uid)), "user_name": uname, "msg": f"کاربر شناسایی شد: {uname} ({uid})"}
+            u_ent = await _resolve_user_by_numeric_id(c, uid)
+            if u_ent is None:
+                return {
+                    "ok": False,
+                    "msg": "تلگرام اجازه دسترسی مستقیم به این آیدی عددی را نداد؛ لینک یکی از پیام‌های کاربر یا @نام‌کاربری او را بدهید.",
+                }
+            real_id = int(getattr(u_ent, "id", uid) or uid)
+            uname = (
+                f"{getattr(u_ent, 'first_name', '') or ''} {getattr(u_ent, 'last_name', '') or ''}".strip()
+                or getattr(u_ent, "username", "")
+                or str(real_id)
+            )
+            return {"ok": True, "user_id": real_id, "user_name": uname, "msg": f"کاربر شناسایی شد: {uname} ({real_id})"}
 
         uname_q = raw[1:].strip() if raw.startswith("@") else raw
         u_ent = await c.get_entity(uname_q)
         uid = int(getattr(u_ent, "id", 0) or 0)
         if uid <= 0:
             return {"ok": False, "msg": "کاربر پیدا نشد."}
-        uname = f"{getattr(u_ent, 'first_name', '') or ''} {getattr(u_ent, 'last_name', '') or ''}".strip() or getattr(u_ent, "username", "") or str(uid)
+        uname = (
+            f"{getattr(u_ent, 'first_name', '') or ''} {getattr(u_ent, 'last_name', '') or ''}".strip()
+            or getattr(u_ent, "username", "")
+            or str(uid)
+        )
         return {"ok": True, "user_id": uid, "user_name": uname, "msg": f"کاربر شناسایی شد: {uname} ({uid})"}
     except Exception as e:
         return {"ok": False, "msg": f"خطا در شناسایی کاربر: {e}"}
@@ -1337,7 +1395,7 @@ def api_del_account():
 def api_identify_user():
     q = (request.args.get("query") or "").strip()
     acc_key = resolve_acc_key(request.args.get("acc_key") or "")
-    return jsonify(run_coro(do_identify_user(q, acc_key=acc_key), timeout=25))
+    return jsonify(run_coro(do_identify_user(q, acc_key=acc_key), timeout=30))
 
 
 @app.route("/api/groups")
@@ -1440,10 +1498,10 @@ def api_add_responder():
     dest_raw = (request.args.get("dest") or "").strip()
     texts = split_multi_texts(request.args.get("texts") or "")
     delay_sec = max(0.001, float(request.args.get("delay_sec") or 0.001))
-    max_count = int(request.args.get("max_count") or 10)
-    if max_count > 10:
-        return jsonify({"ok": False, "msg": "تعداد در پاسخگو حداکثر ۱۰ می‌تواند باشد."})
-    max_count = max(1, max_count)
+    burst_count = int(request.args.get("burst_count") or 1)
+    if burst_count > 5:
+        return jsonify({"ok": False, "msg": "تعداد ارسال همزمان حداکثر ۵ می‌تواند باشد."})
+    burst_count = max(1, burst_count)
 
     if uid <= 0:
         return jsonify({"ok": False, "msg": "ابتدا کاربر را شناسایی و تایید کنید."})
@@ -1463,7 +1521,7 @@ def api_add_responder():
         "dest_peer": dest_peer,
         "texts": texts,
         "delay_sec": delay_sec,
-        "max_count": max_count,
+        "burst_count": burst_count,
         "sent_count": 0,
         "m_idx": 0,
         "active": True,
@@ -1471,8 +1529,8 @@ def api_add_responder():
     resp_seq += 1
     responders.append(r)
     save_state_disk()
-    add_log(f"Responder #{r['id']} active for user {uname} ({uid}) in {dest_raw}")
-    return jsonify({"ok": True, "msg": f"پاسخگو #{r['id']} برای «{uname}» فعال شد."})
+    add_log(f"Responder #{r['id']} (burst={burst_count}, infinite) active for {uname} ({uid})")
+    return jsonify({"ok": True, "msg": f"پاسخگو #{r['id']} برای «{uname}» (ارسال همزمان: {burst_count}) فعال شد."})
 
 
 @app.route("/api/responder_ctrl")
@@ -1496,7 +1554,6 @@ def api_userbot_toggle():
     enable = state_str in ("1", "true", "on")
 
     if enable:
-        # تسک‌های در حال اجرا پاک می‌شوند تا به صورت دائم حذف بمانند
         jobs[:] = [j for j in jobs if not j.get("running")]
         save_state_disk()
         userbot_data["enabled"] = True
