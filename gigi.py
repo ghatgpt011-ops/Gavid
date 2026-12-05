@@ -427,7 +427,6 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
         text = (event.raw_text or "").strip()
         lower = text.lower()
 
-        # ---------- سین زدن پیام‌های گروه فقط برای تسک‌های فعال «ارسال پیام (spam)» و «ریپلای (reply)» ----------
         if not userbot_data.get("enabled") and not is_out and chat_id is not None:
             should_read = False
             for j in list(jobs):
@@ -451,7 +450,6 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
                 except Exception:
                     pass
 
-        # ---------- 1) پاسخگو (بدون توقف خودکار تا وقتی خودت متوقف/حذف کنی) ----------
         if not userbot_data.get("enabled") and not is_out and sender_id is not None:
             for r in list(responders):
                 if not r.get("active"):
@@ -487,7 +485,6 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
 
                 asyncio.create_task(fire_responder_burst(r, event, delay_sec, r_texts, burst_cnt))
 
-        # ---------- 2) حالت روشن بودن ربات (سلف‌بات روی اکانت) ----------
         if not userbot_data.get("enabled"):
             return
 
@@ -1242,7 +1239,7 @@ async def do_remote_inspect(link_raw: str):
             return {
                 "ok": True,
                 "title": str(title),
-                "type_label": "گروه خصوصی",
+                "type_label": "لینک دعوت گروه",
                 "members_count": int(p_count or 0),
                 "msg": f"اسم گروه: {title} (اعضا: {p_count or 0})",
             }
@@ -1263,7 +1260,7 @@ async def do_remote_inspect(link_raw: str):
         return {"ok": False, "msg": f"خطا در بررسی لینک: {e}"}
 
 
-async def _join_one_account(acc_obj, kind: str, val: str):
+async def _join_one_account(acc_obj, kind: str, val: str, group_title: str = "گروه"):
     k = acc_obj.get("key", "")
     label = acc_obj.get("name") or acc_obj.get("phone") or k
     t0 = time.perf_counter()
@@ -1273,11 +1270,13 @@ async def _join_one_account(acc_obj, kind: str, val: str):
     try:
         if kind == "hash":
             await c(functions.messages.ImportChatInviteRequest(hash=val))
+            status_txt = f"از طریق لینک دعوت به «{group_title}» پیوست ✓"
         else:
             await c(functions.channels.JoinChannelRequest(channel=val))
-        return {"key": k, "name": label, "ok": True, "status": "عضو شد ✓", "ms": int((time.perf_counter() - t0) * 1000)}
+            status_txt = f"از طریق لینک به «{group_title}» پیوست ✓"
+        return {"key": k, "name": label, "ok": True, "status": status_txt, "ms": int((time.perf_counter() - t0) * 1000)}
     except UserAlreadyParticipantError:
-        return {"key": k, "name": label, "ok": True, "status": "قبلاً عضو بود ✓", "ms": int((time.perf_counter() - t0) * 1000)}
+        return {"key": k, "name": label, "ok": True, "status": f"از قبل در «{group_title}» عضو بود ✓", "ms": int((time.perf_counter() - t0) * 1000)}
     except FloodWaitError as fw:
         return {"key": k, "name": label, "ok": False, "status": f"محدودیت {fw.seconds}s", "ms": int((time.perf_counter() - t0) * 1000)}
     except Exception as e:
@@ -1291,12 +1290,34 @@ async def do_remote_join_all(link_raw: str):
     if not accounts:
         return {"ok": False, "msg": "هیچ اکانتی ثبت نشده است.", "results": []}
 
+    group_title = "گروه"
+    inspector_key = next((a["key"] for a in accounts if a.get("key") in clients), "")
+    if inspector_key:
+        try:
+            c_insp = clients[inspector_key]
+            if kind == "hash":
+                inv = await c_insp(functions.messages.CheckChatInviteRequest(hash=val))
+                chat_obj = getattr(inv, "chat", None)
+                group_title = str(getattr(inv, "title", None) or getattr(chat_obj, "title", None) or "گروه")
+            else:
+                ent = await c_insp.get_entity(val)
+                group_title = str(getattr(ent, "title", None) or getattr(ent, "first_name", None) or val)
+        except Exception:
+            pass
+
     t0 = time.perf_counter()
-    results = await asyncio.gather(*(_join_one_account(a, kind, val) for a in list(accounts)))
+    results = await asyncio.gather(*(_join_one_account(a, kind, val, group_title) for a in list(accounts)))
     ok_cnt = sum(1 for r in results if r.get("ok"))
-    add_log(f"Remote join {val}: {ok_cnt}/{len(results)} succeeded")
+    joined_names = [r.get("name") for r in results if r.get("ok")]
+    summary_line = (
+        f"از طریق لینک دعوت به «{group_title}» پیوستند ({ok_cnt}/{len(results)}): "
+        + ("، ".join(joined_names) if joined_names else "هیچ اکانتی")
+    )
+    add_log(summary_line)
     return {
         "ok": True,
+        "group_title": group_title,
+        "summary_line": summary_line,
         "ok_count": ok_cnt,
         "total": len(results),
         "total_ms": int((time.perf_counter() - t0) * 1000),
