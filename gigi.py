@@ -21,6 +21,7 @@ from telethon.errors import (
     UserAlreadyParticipantError,
 )
 from telethon.sessions import StringSession
+from telethon.tl.functions.account import UpdateStatusRequest
 from telethon.tl.functions.messages import SendReactionRequest
 from telethon.tl.functions.users import GetUsersRequest
 from telethon.tl.types import InputPeerUser, ReactionEmoji
@@ -391,6 +392,25 @@ def run_coro(coro, timeout=35):
         return {"ok": False, "msg": f"خطا: {e}"}
 
 
+async def _chat_matches_target(c: TelegramClient, event_chat_id, raw_target) -> bool:
+    if event_chat_id is None:
+        return False
+    parsed = parse_target(raw_target)
+    if parsed == "":
+        return False
+    if str(event_chat_id) == str(parsed):
+        return True
+    try:
+        ent = await c.get_entity(parsed)
+        ent_id = getattr(ent, "id", None)
+        if ent_id is not None:
+            if str(event_chat_id) == str(ent_id) or str(event_chat_id) == f"-100{ent_id}" or str(event_chat_id) == f"-{ent_id}":
+                return True
+    except Exception:
+        pass
+    return False
+
+
 async def attach_event_handlers(c: TelegramClient, acc_key: str):
     if acc_key in hooked_clients:
         return
@@ -406,6 +426,30 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
         is_out = bool(event.out)
         text = (event.raw_text or "").strip()
         lower = text.lower()
+
+        # ---------- سین زدن پیام‌های گروه فقط برای تسک‌های فعال «ارسال پیام (spam)» و «ریپلای (reply)» ----------
+        if not userbot_data.get("enabled") and not is_out and chat_id is not None:
+            should_read = False
+            for j in list(jobs):
+                if not j.get("running"):
+                    continue
+                if norm_key(j.get("acc_key") or "") != norm_key(acc_key):
+                    continue
+                j_mode = (j.get("mode") or "").strip().lower()
+                if j_mode not in ("spam", "reply"):
+                    continue
+                for raw_dst in (j.get("targets") or []):
+                    if await _chat_matches_target(c, chat_id, raw_dst):
+                        should_read = True
+                        break
+                if should_read:
+                    break
+
+            if should_read:
+                try:
+                    await c.send_read_acknowledge(chat_id, max_id=event.id)
+                except Exception:
+                    pass
 
         # ---------- 1) پاسخگو (بدون توقف خودکار تا وقتی خودت متوقف/حذف کنی) ----------
         if not userbot_data.get("enabled") and not is_out and sender_id is not None:
@@ -829,6 +873,34 @@ async def is_acc_logged_in(acc_key: str) -> bool:
         return False
 
 
+async def keep_active_accounts_online_loop():
+    while True:
+        try:
+            if not userbot_data.get("enabled"):
+                active_keys = set()
+                for j in list(jobs):
+                    if j.get("running"):
+                        k = norm_key(j.get("acc_key") or "")
+                        if k:
+                            active_keys.add(k)
+                for r in list(responders):
+                    if r.get("active"):
+                        k = norm_key(r.get("acc_key") or "")
+                        if k:
+                            active_keys.add(k)
+
+                for k in active_keys:
+                    c = clients.get(k)
+                    if c is not None and c.is_connected():
+                        try:
+                            await c(UpdateStatusRequest(offline=False))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        await asyncio.sleep(15)
+
+
 async def restore_all_sessions():
     global auth_status
     for a in list(accounts):
@@ -852,6 +924,7 @@ async def restore_all_sessions():
     act = get_active_acc()
     if act:
         auth_status = f"اکانت فعال: {act.get('name') or act.get('phone')}"
+    asyncio.create_task(keep_active_accounts_online_loop())
 
 
 async def do_send_code(raw_phone: str):
@@ -882,7 +955,6 @@ async def do_send_code(raw_phone: str):
         acc_obj["kicked"] = False
 
     try:
-        # یک کلاینت تمیز فقط برای فرایند لاگین این شماره بساز تا با سشن‌های قبلی تداخل نکند
         c = build_tg_client("")
         await c.connect()
         sent = await c.send_code_request(phone)
@@ -986,7 +1058,6 @@ async def do_verify_code(code: str, password: str = ""):
 
 
 async def _resolve_user_by_numeric_id(c: TelegramClient, uid: int):
-    # 1) تلاش مستقیم
     try:
         ent = await c.get_entity(uid)
         if ent is not None:
@@ -994,7 +1065,6 @@ async def _resolve_user_by_numeric_id(c: TelegramClient, uid: int):
     except Exception:
         pass
 
-    # 2) جست‌وجو در دیالوگ‌ها و پیام‌های چت‌ها برای پر شدن کش access_hash
     try:
         dialogs = await c.get_dialogs(limit=100)
         for d in dialogs:
@@ -1012,7 +1082,6 @@ async def _resolve_user_by_numeric_id(c: TelegramClient, uid: int):
     except Exception:
         pass
 
-    # 3) تلاش با GetUsersRequest
     try:
         res = await c(GetUsersRequest([InputPeerUser(uid, 0)]))
         if res:
@@ -1262,6 +1331,11 @@ async def job_worker(job):
                 continue
 
             c = clients[acc_key]
+            try:
+                await c(UpdateStatusRequest(offline=False))
+            except Exception:
+                pass
+
             targets = job.get("targets") or []
             if not targets:
                 job["running"] = False
