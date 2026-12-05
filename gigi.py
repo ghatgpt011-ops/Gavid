@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import tempfile
 import time
 from threading import Thread
 from urllib.parse import urlparse
@@ -52,15 +53,17 @@ resp_seq = 1
 server_logs = []
 hooked_clients = set()
 
+DEFAULT_TARGET_TEXTS = [
+    "You are absolute trash, nobody likes you.",
+    "Keep talking, your stupidity is entertaining.",
+]
+
 userbot_data = {
     "enabled_accounts": [],
     "owners": [],
     "spam_texts": [],
     "spam_delay": 0.2,
-    "target_texts": [
-        "You are absolute trash, nobody likes you.",
-        "Keep talking, your stupidity is entertaining.",
-    ],
+    "target_texts": list(DEFAULT_TARGET_TEXTS),
     "targets": [],
     "friends": [],
     "enemy_targets": [],
@@ -90,9 +93,10 @@ HELP_TEXT = """𝙈𝙀𝙉𝙐 / 𝙃𝙀𝙇𝙋 🔥
 `stopspam`
 
 𝙏𝙖𝙧𝙜𝙚𝙩 : 🎯
-`targed`
+`targed` (reply on user)
 `deltarged` [number]
 `listtarged`
+`adtext` (reply on .txt file)
 `setemoji` [emoji]
 `tofan` [count] [delay]
 `stoptofan`
@@ -331,6 +335,8 @@ def load_userbot_disk() -> None:
             for k, v in d.items():
                 if k in userbot_data:
                     userbot_data[k] = v
+            if not isinstance(userbot_data.get("target_texts"), list) or not userbot_data["target_texts"]:
+                userbot_data["target_texts"] = list(DEFAULT_TARGET_TEXTS)
     except Exception:
         pass
 
@@ -432,6 +438,37 @@ async def _chat_matches_target(c: TelegramClient, event_chat_id, raw_target) -> 
     return False
 
 
+async def _extract_txt_lines_from_reply(c: TelegramClient, event) -> list[str]:
+    if not event.is_reply:
+        return []
+    rm = await event.get_reply_message()
+    if rm is None:
+        return []
+
+    tmp_path = None
+    try:
+        if getattr(rm, "document", None) or getattr(rm, "media", None):
+            fd, tmp_path = tempfile.mkstemp(suffix=".txt")
+            os.close(fd)
+            downloaded = await rm.download_media(file=tmp_path)
+            target_file = downloaded or tmp_path
+            if target_file and os.path.exists(target_file):
+                with open(target_file, "r", encoding="utf-8", errors="ignore") as f:
+                    lines = [line.strip() for line in f.read().splitlines() if line.strip()]
+                return lines
+
+        raw_t = (getattr(rm, "raw_text", None) or "").strip()
+        if raw_t:
+            return [line.strip() for line in raw_t.splitlines() if line.strip()]
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return []
+
+
 async def attach_event_handlers(c: TelegramClient, acc_key: str):
     if acc_key in hooked_clients:
         return
@@ -512,7 +549,16 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
         if not ub_on_for_this_acc:
             return
 
+        try:
+            me = await c.get_me()
+            my_id = int(me.id) if me else None
+        except Exception:
+            my_id = None
+
         owners = set(int(x) for x in (userbot_data.get("owners") or []) if str(x).isdigit())
+        if my_id is not None:
+            owners.add(my_id)
+
         is_auth = is_out or (sender_id is not None and int(sender_id) in owners)
 
         if sender_id is not None and not is_out and int(sender_id) not in owners:
@@ -564,11 +610,28 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
                 f"📊 **STATS**\n"
                 f"👥 **Owners:** {len(userbot_data['owners'])}\n"
                 f"🎯 **Targets:** {len(userbot_data['targets'])}\n"
+                f"📝 **Target Texts:** {len(userbot_data['target_texts'])}\n"
                 f"💞 **Friends:** {len(userbot_data['friends'])}\n"
                 f"🧌 **Enemies:** {len(userbot_data['enemy_targets'])}\n"
                 f"✍️ **Reactions:** {len(userbot_data['reaction_users'])}\n"
                 f"📤 **Spams:** {len(userbot_data['spam_texts'])}"
             )
+            return
+
+        if lower == "adtext":
+            if not event.is_reply:
+                await event.reply("⚠️ **روی یک فایل .txt ریپلای بزنید و `adtext` بفرستید.**")
+                return
+            lines = await _extract_txt_lines_from_reply(c, event)
+            if not lines:
+                await event.reply("⚠️ **خطی در فایل متنی پیدا نشد یا فایل قابل خواندن نبود.**")
+                return
+            if not isinstance(userbot_data.get("target_texts"), list):
+                userbot_data["target_texts"] = []
+            userbot_data["target_texts"].extend(lines)
+            save_userbot_disk()
+            add_log(f"adtext added {len(lines)} lines on {acc_label(acc_key)}")
+            await event.reply(f"✅ **{len(lines)} جمله به لیست پیام‌های تارگت اضافه شد.** (مجموع: {len(userbot_data['target_texts'])})")
             return
 
         if lower.startswith("addspam"):
@@ -691,10 +754,24 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
 
         if lower in ["targed", "target"]:
             tid = await get_replied_uid()
-            if tid and tid not in userbot_data["targets"]:
-                userbot_data["targets"].append(tid)
+            if tid and int(tid) not in userbot_data["targets"]:
+                userbot_data["targets"].append(int(tid))
                 save_userbot_disk()
-                await event.reply("🎯 **Target added.**")
+                await event.reply(f"🎯 **Target added:** `{tid}`")
+            elif tid:
+                await event.reply("🎯 **Target already in list.**")
+            else:
+                await event.reply("⚠️ **روی پیام شخص ریپلای بزنید.**")
+            return
+
+        if lower.startswith("deltarged"):
+            parts = text.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                idx = int(parts[1]) - 1
+                if 0 <= idx < len(userbot_data["targets"]):
+                    removed_id = userbot_data["targets"].pop(idx)
+                    save_userbot_disk()
+                    await event.reply(f"🗑️ **Target removed:** `{removed_id}`")
             return
 
         if lower == "listtarged":
@@ -704,32 +781,37 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
 
         if lower.startswith("setemoji"):
             parts = text.split(maxsplit=1)
-            if len(parts) >= 2:
+            if len(parts) >= 2 and parts[1].strip():
                 userbot_data["current_emoji"] = parts[1].strip()
                 save_userbot_disk()
                 await event.reply(f"✅ **Emoji:** {userbot_data['current_emoji']}")
             return
 
-        if lower.startswith("tofan") and userbot_data["targets"]:
+        if lower.startswith("tofan"):
+            if not userbot_data.get("targets"):
+                await event.reply("⚠️ **ابتدا با `targed` روی پیام فرد ریپلای بزنید.**")
+                return
+            t_texts = userbot_data.get("target_texts") or DEFAULT_TARGET_TEXTS
             parts = text.split()
             cnt = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 10
             dly = float(parts[2]) if len(parts) >= 3 and parts[2].replace(".", "", 1).isdigit() else 0.1
             ub_active_tofans[(acc_key, chat_id)] = True
-            emj = userbot_data["current_emoji"]
+            emj = userbot_data.get("current_emoji") or "🎯"
             await event.reply(f"🎯 **Tofan started!** Count: {cnt} | Delay: {dly}s")
 
             async def ub_tof():
                 t_cnt = 0
                 while t_cnt < cnt and ub_active_tofans.get((acc_key, chat_id), False):
                     try:
-                        txt = random.choice(userbot_data["target_texts"])
-                        mentions = "".join(f"[{emj}](tg://user?id={tid})" for tid in userbot_data["targets"])
-                        await c.send_message(chat_id, f"{txt}\n\n{mentions}")
+                        txt = random.choice(t_texts)
+                        mentions = "".join(f"[{emj}](tg://user?id={int(tid)})" for tid in userbot_data["targets"])
+                        await c.send_message(chat_id, f"{txt}\n\n{mentions}", parse_mode="md")
                         t_cnt += 1
                         if dly > 0:
                             await asyncio.sleep(dly)
-                    except Exception:
-                        await asyncio.sleep(0.05)
+                    except Exception as e:
+                        add_log(f"tofan error on {acc_key}: {e}")
+                        await asyncio.sleep(0.15)
                 ub_active_tofans[(acc_key, chat_id)] = False
 
             asyncio.create_task(ub_tof())
@@ -1683,6 +1765,9 @@ def api_userbot_toggle():
 
     label = acc_label(acc_key)
     if enable:
+        logged = run_coro(is_acc_logged_in(acc_key), timeout=25)
+        if not logged:
+            return jsonify({"ok": False, "enabled": False, "msg": f"اکانت «{label}» متصل نیست؛ ابتدا متصل کنید."})
         jobs[:] = [j for j in jobs if not (j.get("running") and norm_key(j.get("acc_key") or "") == norm_key(acc_key))]
         save_state_disk()
         set_userbot_for_acc(acc_key, True)
@@ -1692,7 +1777,7 @@ def api_userbot_toggle():
             "ok": True,
             "enabled": True,
             "acc_key": acc_key,
-            "msg": f"ربات فقط روی اکانت «{label}» روشن شد؛ تسک‌های در حال اجرای این اکانت حذف و بخش‌هایش قفل شدند.",
+            "msg": f"ربات فقط روی اکانت «{label}» روشن شد؛ دستور help یا منو را در تلگرام بفرستید.",
         })
 
     set_userbot_for_acc(acc_key, False)
