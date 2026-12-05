@@ -53,7 +53,7 @@ server_logs = []
 hooked_clients = set()
 
 userbot_data = {
-    "enabled": False,
+    "enabled_accounts": [],
     "owners": [],
     "spam_texts": [],
     "spam_delay": 0.2,
@@ -144,6 +144,27 @@ def add_log(msg: str) -> None:
 def norm_key(val: str) -> str:
     s = str(val or "").strip().replace("\u200f", "").replace("\u200e", "")
     return re.sub(r"[^\d+A-Za-z_-]", "", s)
+
+
+def is_userbot_on(acc_key: str) -> bool:
+    k = norm_key(acc_key)
+    if not k:
+        return False
+    enabled_list = [norm_key(x) for x in (userbot_data.get("enabled_accounts") or [])]
+    return k in enabled_list
+
+
+def set_userbot_for_acc(acc_key: str, state: bool) -> None:
+    k = norm_key(acc_key)
+    if not k:
+        return
+    cur = [norm_key(x) for x in (userbot_data.get("enabled_accounts") or []) if norm_key(x)]
+    if state:
+        if k not in cur:
+            cur.append(k)
+    else:
+        cur = [x for x in cur if x != k]
+    userbot_data["enabled_accounts"] = cur
 
 
 def normalize_phone(p: str) -> str:
@@ -426,8 +447,9 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
         is_out = bool(event.out)
         text = (event.raw_text or "").strip()
         lower = text.lower()
+        ub_on_for_this_acc = is_userbot_on(acc_key)
 
-        if not userbot_data.get("enabled") and not is_out and chat_id is not None:
+        if not ub_on_for_this_acc and not is_out and chat_id is not None:
             should_read = False
             for j in list(jobs):
                 if not j.get("running"):
@@ -450,9 +472,11 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
                 except Exception:
                     pass
 
-        if not userbot_data.get("enabled") and not is_out and sender_id is not None:
+        if not ub_on_for_this_acc and not is_out and sender_id is not None:
             for r in list(responders):
                 if not r.get("active"):
+                    continue
+                if norm_key(r.get("acc_key") or "") != norm_key(acc_key):
                     continue
                 if int(r.get("target_user_id") or 0) != int(sender_id):
                     continue
@@ -485,7 +509,7 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
 
                 asyncio.create_task(fire_responder_burst(r, event, delay_sec, r_texts, burst_cnt))
 
-        if not userbot_data.get("enabled"):
+        if not ub_on_for_this_acc:
             return
 
         owners = set(int(x) for x in (userbot_data.get("owners") or []) if str(x).isdigit())
@@ -588,12 +612,12 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
             parts = text.split()
             cnt = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 10
             dly = float(parts[2]) if len(parts) >= 3 and parts[2].replace(".", "", 1).isdigit() else userbot_data["spam_delay"]
-            ub_active_spams[chat_id] = True
+            ub_active_spams[(acc_key, chat_id)] = True
             await event.reply(f"🚀 **Started!** Count: {cnt} | Delay: {dly}s")
 
             async def ub_spam():
                 s_cnt = 0
-                while s_cnt < cnt and ub_active_spams.get(chat_id, False):
+                while s_cnt < cnt and ub_active_spams.get((acc_key, chat_id), False):
                     try:
                         await c.send_message(chat_id, random.choice(userbot_data["spam_texts"]))
                         s_cnt += 1
@@ -601,15 +625,15 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
                             await asyncio.sleep(dly)
                     except Exception:
                         await asyncio.sleep(0.05)
-                ub_active_spams[chat_id] = False
+                ub_active_spams[(acc_key, chat_id)] = False
 
             asyncio.create_task(ub_spam())
             return
 
         if lower in ["stopspam", "stop"]:
-            ub_active_spams[chat_id] = False
-            ub_active_tofans[chat_id] = False
-            ub_active_replies[chat_id] = False
+            ub_active_spams[(acc_key, chat_id)] = False
+            ub_active_tofans[(acc_key, chat_id)] = False
+            ub_active_replies[(acc_key, chat_id)] = False
             await event.reply("⛔ **Stopped.**")
             return
 
@@ -641,12 +665,12 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
             parts = text.split()
             cnt = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 10
             dly = float(parts[2]) if len(parts) >= 3 and parts[2].replace(".", "", 1).isdigit() else 1.0
-            ub_active_replies[chat_id] = True
+            ub_active_replies[(acc_key, chat_id)] = True
             await event.reply(f"🔄 **Reply started!** Count: {cnt} | Delay: {dly}s")
 
             async def ub_rep():
                 r_cnt = 0
-                while r_cnt < cnt and ub_active_replies.get(chat_id, False):
+                while r_cnt < cnt and ub_active_replies.get((acc_key, chat_id), False):
                     try:
                         txt = random.choice(userbot_data["reply_texts"]) if userbot_data["reply_texts"] else "Auto Reply"
                         await c.send_message(chat_id, txt, reply_to=rm.id)
@@ -655,13 +679,13 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
                             await asyncio.sleep(dly)
                     except Exception:
                         await asyncio.sleep(0.05)
-                ub_active_replies[chat_id] = False
+                ub_active_replies[(acc_key, chat_id)] = False
 
             asyncio.create_task(ub_rep())
             return
 
         if lower == "stopreply":
-            ub_active_replies[chat_id] = False
+            ub_active_replies[(acc_key, chat_id)] = False
             await event.reply("⛔ **Reply stopped.**")
             return
 
@@ -690,13 +714,13 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
             parts = text.split()
             cnt = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 10
             dly = float(parts[2]) if len(parts) >= 3 and parts[2].replace(".", "", 1).isdigit() else 0.1
-            ub_active_tofans[chat_id] = True
+            ub_active_tofans[(acc_key, chat_id)] = True
             emj = userbot_data["current_emoji"]
             await event.reply(f"🎯 **Tofan started!** Count: {cnt} | Delay: {dly}s")
 
             async def ub_tof():
                 t_cnt = 0
-                while t_cnt < cnt and ub_active_tofans.get(chat_id, False):
+                while t_cnt < cnt and ub_active_tofans.get((acc_key, chat_id), False):
                     try:
                         txt = random.choice(userbot_data["target_texts"])
                         mentions = "".join(f"[{emj}](tg://user?id={tid})" for tid in userbot_data["targets"])
@@ -706,13 +730,13 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
                             await asyncio.sleep(dly)
                     except Exception:
                         await asyncio.sleep(0.05)
-                ub_active_tofans[chat_id] = False
+                ub_active_tofans[(acc_key, chat_id)] = False
 
             asyncio.create_task(ub_tof())
             return
 
         if lower == "stoptofan":
-            ub_active_tofans[chat_id] = False
+            ub_active_tofans[(acc_key, chat_id)] = False
             await event.reply("⛔ **Tofan stopped.**")
             return
 
@@ -873,26 +897,25 @@ async def is_acc_logged_in(acc_key: str) -> bool:
 async def keep_active_accounts_online_loop():
     while True:
         try:
-            if not userbot_data.get("enabled"):
-                active_keys = set()
-                for j in list(jobs):
-                    if j.get("running"):
-                        k = norm_key(j.get("acc_key") or "")
-                        if k:
-                            active_keys.add(k)
-                for r in list(responders):
-                    if r.get("active"):
-                        k = norm_key(r.get("acc_key") or "")
-                        if k:
-                            active_keys.add(k)
+            active_keys = set()
+            for j in list(jobs):
+                if j.get("running"):
+                    k = norm_key(j.get("acc_key") or "")
+                    if k and not is_userbot_on(k):
+                        active_keys.add(k)
+            for r in list(responders):
+                if r.get("active"):
+                    k = norm_key(r.get("acc_key") or "")
+                    if k and not is_userbot_on(k):
+                        active_keys.add(k)
 
-                for k in active_keys:
-                    c = clients.get(k)
-                    if c is not None and c.is_connected():
-                        try:
-                            await c(UpdateStatusRequest(offline=False))
-                        except Exception:
-                            pass
+            for k in active_keys:
+                c = clients.get(k)
+                if c is not None and c.is_connected():
+                    try:
+                        await c(UpdateStatusRequest(offline=False))
+                    except Exception:
+                        pass
         except Exception:
             pass
         await asyncio.sleep(15)
@@ -962,7 +985,7 @@ async def do_send_code(raw_phone: str):
             "client": c,
         }
         if code_type == "SentCodeTypeApp":
-            auth_status = f"کد ({code_type}) به {phone} ارسال شد (در اپ تلگرام چک کنید؛ اگر نیامد از لینک پیام/یوزرنیم یا API شخصی استفاده کنید)."
+            auth_status = f"کد ({code_type}) به {phone} ارسال شد (در اپ تلگرام چک کنید)."
         else:
             auth_status = f"کد ({code_type}) به {phone} ارسال شد؛ کد را وارد کنید."
         add_log(auth_status)
@@ -1328,9 +1351,9 @@ async def do_remote_join_all(link_raw: str):
 async def job_worker(job):
     acc_key = job.get("acc_key") or ""
     while job in jobs:
-        if userbot_data.get("enabled"):
+        if is_userbot_on(acc_key):
             job["running"] = False
-            job["heal_state"] = "متوقف (ربات روشن است)"
+            job["heal_state"] = "متوقف (ربات این اکانت روشن است)"
             await asyncio.sleep(0.5)
             continue
 
@@ -1465,7 +1488,12 @@ def api_switch_account():
             auth_status = f"اکانت فعال: {a.get('name') or a.get('phone')}"
             save_accounts_disk()
             add_log(f"Switched active account to: {a.get('name')} ({a.get('phone')})")
-            return jsonify({"ok": True, "active_acc_key": active_acc_key, "auth_msg": auth_status})
+            return jsonify({
+                "ok": True,
+                "active_acc_key": active_acc_key,
+                "userbot_enabled": is_userbot_on(active_acc_key),
+                "auth_msg": auth_status,
+            })
     return jsonify({"ok": False, "msg": "اکانت پیدا نشد."})
 
 
@@ -1478,6 +1506,8 @@ def api_del_account():
         rkey = removed.get("key", "")
         clients.pop(rkey, None)
         pending_auth.pop(rkey, None)
+        set_userbot_for_acc(rkey, False)
+        save_userbot_disk()
         jobs[:] = [j for j in jobs if j.get("acc_key") != rkey]
         save_state_disk()
     active_acc_key = accounts[0]["key"] if accounts else ""
@@ -1522,12 +1552,12 @@ def api_remote_join_all():
 @app.route("/api/add_job")
 def api_add_job():
     global job_seq
-    if userbot_data.get("enabled"):
-        return jsonify({"ok": False, "msg": "ربات روشن است؛ ابتدا ربات را خاموش کنید."})
-
     acc_key = resolve_acc_key(request.args.get("acc_key") or "")
     if not acc_key or not run_coro(is_acc_logged_in(acc_key), timeout=20):
         return jsonify({"ok": False, "msg": "اکانت انتخاب‌شده متصل نیست."})
+
+    if is_userbot_on(acc_key):
+        return jsonify({"ok": False, "msg": "ربات روی این اکانت روشن است؛ ابتدا ربات این اکانت را خاموش کنید."})
 
     mode = (request.args.get("mode") or "spam").strip().lower()
     if mode not in ("spam", "forward", "reply"):
@@ -1581,12 +1611,12 @@ def api_add_job():
 @app.route("/api/add_responder")
 def api_add_responder():
     global resp_seq
-    if userbot_data.get("enabled"):
-        return jsonify({"ok": False, "msg": "ربات روشن است؛ ابتدا ربات را خاموش کنید."})
-
     acc_key = resolve_acc_key(request.args.get("acc_key") or "")
     if not acc_key or not run_coro(is_acc_logged_in(acc_key), timeout=20):
         return jsonify({"ok": False, "msg": "اکانت متصل نیست."})
+
+    if is_userbot_on(acc_key):
+        return jsonify({"ok": False, "msg": "ربات روی این اکانت روشن است؛ ابتدا ربات این اکانت را خاموش کنید."})
 
     uid = int(request.args.get("user_id") or 0)
     uname = (request.args.get("user_name") or str(uid)).strip()
@@ -1647,22 +1677,42 @@ def api_responder_ctrl():
 def api_userbot_toggle():
     state_str = (request.args.get("state") or "").strip().lower()
     enable = state_str in ("1", "true", "on")
+    acc_key = resolve_acc_key(request.args.get("acc_key") or "")
+    if not acc_key:
+        return jsonify({"ok": False, "enabled": False, "msg": "هیچ اکانت فعالی انتخاب نشده است."})
 
+    label = acc_label(acc_key)
     if enable:
-        jobs[:] = [j for j in jobs if not j.get("running")]
+        jobs[:] = [j for j in jobs if not (j.get("running") and norm_key(j.get("acc_key") or "") == norm_key(acc_key))]
         save_state_disk()
-        userbot_data["enabled"] = True
+        set_userbot_for_acc(acc_key, True)
         save_userbot_disk()
-        add_log("Userbot mode turned ON; running tasks removed.")
-        return jsonify({"ok": True, "enabled": True, "msg": "ربات روشن شد؛ تسک‌های در حال اجرا حذف شدند و بخش‌ها قفل شدند."})
+        add_log(f"Userbot mode turned ON for {label} ({acc_key}).")
+        return jsonify({
+            "ok": True,
+            "enabled": True,
+            "acc_key": acc_key,
+            "msg": f"ربات فقط روی اکانت «{label}» روشن شد؛ تسک‌های در حال اجرای این اکانت حذف و بخش‌هایش قفل شدند.",
+        })
 
-    userbot_data["enabled"] = False
-    ub_active_spams.clear()
-    ub_active_tofans.clear()
-    ub_active_replies.clear()
+    set_userbot_for_acc(acc_key, False)
+    for k_pair in list(ub_active_spams.keys()):
+        if norm_key(k_pair[0]) == norm_key(acc_key):
+            ub_active_spams.pop(k_pair, None)
+    for k_pair in list(ub_active_tofans.keys()):
+        if norm_key(k_pair[0]) == norm_key(acc_key):
+            ub_active_tofans.pop(k_pair, None)
+    for k_pair in list(ub_active_replies.keys()):
+        if norm_key(k_pair[0]) == norm_key(acc_key):
+            ub_active_replies.pop(k_pair, None)
     save_userbot_disk()
-    add_log("Userbot mode turned OFF; panels unlocked.")
-    return jsonify({"ok": True, "enabled": False, "msg": "ربات خاموش شد و بخش‌ها باز شدند."})
+    add_log(f"Userbot mode turned OFF for {label} ({acc_key}).")
+    return jsonify({
+        "ok": True,
+        "enabled": False,
+        "acc_key": acc_key,
+        "msg": f"ربات روی اکانت «{label}» خاموش شد و بخش‌ها باز شدند.",
+    })
 
 
 @app.route("/api/job_ctrl")
@@ -1672,6 +1722,8 @@ def api_job_ctrl():
     for j in jobs:
         if j["id"] == jid:
             if act == "toggle":
+                if not j.get("running", False) and is_userbot_on(j.get("acc_key") or ""):
+                    return jsonify({"ok": False, "msg": "ربات این اکانت روشن است."})
                 j["running"] = not j.get("running", False)
                 j["heal_state"] = "در حال اجرا" if j["running"] else "متوقف"
                 if j["running"]:
@@ -1700,6 +1752,7 @@ def api_state():
             "phone": a.get("phone", ""),
             "connected": bool(a.get("session")) and not bool(a.get("kicked")),
             "active": a.get("key") == cur_key,
+            "userbot_on": is_userbot_on(a.get("key", "")),
         }
         for a in accounts
     ]
@@ -1711,7 +1764,8 @@ def api_state():
         "need_2fa": need_2fa,
         "auth_msg": auth_status,
         "active_acc_key": cur_key,
-        "userbot_enabled": bool(userbot_data.get("enabled")),
+        "userbot_enabled": is_userbot_on(cur_key),
+        "userbot_accounts": [norm_key(x) for x in (userbot_data.get("enabled_accounts") or [])],
         "accounts": acc_out,
         "jobs": jobs,
         "responders": responders,
