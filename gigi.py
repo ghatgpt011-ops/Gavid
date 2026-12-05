@@ -32,10 +32,10 @@ STATE_FILE = os.path.join(BASE_DIR, "tg_state.json")
 app = Flask(__name__)
 
 loop = None
-accounts = []          # [{"key", "phone", "name", "session", "kicked"}]
+accounts = []
 active_acc_key = ""
-clients = {}           # acc_key -> TelegramClient
-pending_auth = {}      # acc_key -> {"phone", "phone_code_hash", "client"}
+clients = {}
+pending_auth = {}
 need_2fa = False
 auth_status = "آماده ورود شماره تلگرام"
 
@@ -66,6 +66,21 @@ def normalize_phone(p: str) -> str:
     elif not s.startswith("+") and re.fullmatch(r"\d{5,16}", s):
         s = "+" + s
     return s
+
+
+def build_tg_client(session_str: str = "") -> TelegramClient:
+    return TelegramClient(
+        StringSession(session_str or ""),
+        API_ID,
+        API_HASH,
+        device_model="Android Phone",
+        system_version="Android 14",
+        app_version="11.2.1",
+        lang_code="en",
+        system_lang_code="en-US",
+        connection_retries=5,
+        retry_delay=1,
+    )
 
 
 def get_active_acc():
@@ -172,8 +187,10 @@ def load_jobs_disk() -> None:
         pass
 
 
-def parse_target(raw: str):
-    s = (raw or "").strip().replace("\u200f", "").replace("\u200e", "")
+def parse_target(raw):
+    if isinstance(raw, int):
+        return raw
+    s = str(raw or "").strip().replace("\u200f", "").replace("\u200e", "")
     if not s:
         return ""
     if s.lstrip("-").isdigit():
@@ -193,8 +210,10 @@ def parse_target(raw: str):
     return s
 
 
-def parse_msg_link(link_raw: str):
-    s = (link_raw or "").strip().replace("\u200f", "").replace("\u200e", "")
+def parse_msg_link(link_raw):
+    s = str(link_raw or "").strip().replace("\u200f", "").replace("\u200e", "")
+    if not s:
+        return "", 0
     u = s if s.startswith("http") else "https://" + s
     parts = [p for p in urlparse(u).path.split("/") if p]
     if parts and parts[0] == "s":
@@ -255,7 +274,7 @@ async def get_or_connect_client(acc_key: str, session_str: str = "", force_recon
         except Exception:
             pass
 
-    c = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    c = build_tg_client(session_str)
     await c.connect()
     clients[acc_key] = c
     return c
@@ -360,8 +379,8 @@ async def do_send_code(raw_phone: str):
 
 async def do_verify_code(code: str, password: str = ""):
     global active_acc_key, need_2fa, auth_status
-    code = (code or "").strip()
-    password = (password or "").strip()
+    code = str(code or "").strip()
+    password = str(password or "").strip()
 
     act = get_active_acc()
     acc_key = act["key"] if act else ""
@@ -458,6 +477,38 @@ async def do_get_groups(kind: str, acc_key: str = ""):
                 out.append({"id": cid, "name": title, "kind": "private"})
 
     return out
+
+
+async def fetch_source_message(c: TelegramClient, link_raw: str):
+    src_chat, msg_id = parse_msg_link(link_raw)
+    if not src_chat or int(msg_id or 0) <= 0:
+        raise ValueError("لینک پیام معتبر نیست")
+    peer = parse_target(src_chat)
+    if isinstance(peer, str):
+        peer = peer.strip()
+    entity = await c.get_entity(peer)
+    msg = await c.get_messages(entity, ids=int(msg_id))
+    if isinstance(msg, list):
+        msg = msg[0] if msg else None
+    if msg is None:
+        raise ValueError("پیام در لینک موردنظر یافت نشد")
+    return entity, msg
+
+
+async def do_fetch_msg(link_raw: str, acc_key: str = ""):
+    target_key = resolve_acc_key(acc_key)
+    if not target_key or not await is_acc_logged_in(target_key):
+        return {"ok": False, "msg": "اکانت متصل نیست."}
+    c = clients.get(target_key)
+    try:
+        entity, msg = await fetch_source_message(c, link_raw)
+        txt = (getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "").strip()
+        if not txt and getattr(msg, "media", None):
+            txt = "[رسانه / فایل]"
+        title = getattr(entity, "title", None) or getattr(entity, "first_name", None) or str(getattr(entity, "id", ""))
+        return {"ok": True, "text": txt, "source_label": f"دریافت شد از {title} (#{msg.id})"}
+    except Exception as e:
+        return {"ok": False, "msg": f"خطا در دریافت پیام: {e}"}
 
 
 async def do_remote_inspect(link_raw: str):
@@ -572,20 +623,18 @@ async def job_worker(job):
                 job["running"] = False
                 continue
 
-            dst = parse_target(targets[job.get("t_idx", 0) % len(targets)])
-            if dst == "":
+            raw_dst = targets[job.get("t_idx", 0) % len(targets)]
+            dst_peer = parse_target(raw_dst)
+            if dst_peer == "":
                 job["running"] = False
                 job["last_error"] = "مقصد نامعتبر است"
                 continue
+            dst_entity = await c.get_entity(dst_peer)
 
             mode = job.get("mode") or "spam"
             if mode == "forward":
-                src_chat, msg_id = parse_msg_link(job.get("link") or "")
-                if not src_chat or msg_id <= 0:
-                    job["running"] = False
-                    job["last_error"] = "لینک پیام نامعتبر است"
-                    continue
-                await c.forward_messages(dst, msg_id, from_peer=parse_target(src_chat))
+                src_entity, src_msg = await fetch_source_message(c, job.get("link") or "")
+                await c.forward_messages(dst_entity, src_msg.id, from_peer=src_entity)
 
             elif mode == "reply":
                 _, msg_id = parse_msg_link(job.get("link") or "")
@@ -595,15 +644,15 @@ async def job_worker(job):
                     job["last_error"] = "شناسه پیام ریپلای نامعتبر است"
                     continue
                 texts = job.get("texts") or []
-                txt = texts[job.get("m_idx", 0) % len(texts)]
+                txt = str(texts[job.get("m_idx", 0) % len(texts)])
                 job["m_idx"] = job.get("m_idx", 0) + 1
-                await c.send_message(dst, txt, reply_to=reply_id)
+                await c.send_message(dst_entity, txt, reply_to=reply_id)
 
             else:
                 texts = job.get("texts") or []
-                txt = texts[job.get("m_idx", 0) % len(texts)]
+                txt = str(texts[job.get("m_idx", 0) % len(texts)])
                 job["m_idx"] = job.get("m_idx", 0) + 1
-                await c.send_message(dst, txt)
+                await c.send_message(dst_entity, txt)
 
             job["ok"] = int(job.get("ok") or 0) + 1
             job["t_idx"] = job.get("t_idx", 0) + 1
@@ -617,7 +666,7 @@ async def job_worker(job):
         except Exception as e:
             job["fail"] = int(job.get("fail") or 0) + 1
             job["t_idx"] = job.get("t_idx", 0) + 1
-            job["last_error"] = str(e)[:80]
+            job["last_error"] = str(e)[:90]
             await asyncio.sleep(max(1.0, float(job.get("delay_sec") or 1.5)))
 
 
@@ -690,7 +739,6 @@ def api_del_account():
         rkey = removed.get("key", "")
         clients.pop(rkey, None)
         pending_auth.pop(rkey, None)
-        # تسک‌های اکانت‌های دیگر حذف نمی‌شوند؛ فقط تسک‌های همان اکانت حذف شده جمع می‌شوند
         jobs[:] = [j for j in jobs if j.get("acc_key") != rkey]
         save_jobs_disk()
     active_acc_key = accounts[0]["key"] if accounts else ""
@@ -706,6 +754,13 @@ def api_groups():
         kind = "group"
     acc_key = resolve_acc_key(request.args.get("acc_key") or "")
     return jsonify(run_coro(do_get_groups(kind, acc_key=acc_key), timeout=25))
+
+
+@app.route("/api/fetch_msg")
+def api_fetch_msg():
+    link = (request.args.get("link") or "").strip()
+    acc_key = resolve_acc_key(request.args.get("acc_key") or "")
+    return jsonify(run_coro(do_fetch_msg(link, acc_key=acc_key), timeout=25))
 
 
 @app.route("/api/remote_inspect")
