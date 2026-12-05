@@ -1,13 +1,14 @@
 import asyncio
 import json
 import os
+import random
 import re
 import time
 from threading import Thread
 from urllib.parse import urlparse
 
 from flask import Flask, jsonify, make_response, request
-from telethon import TelegramClient, functions
+from telethon import TelegramClient, events, functions
 from telethon.errors import (
     FloodWaitError,
     InviteHashExpiredError,
@@ -20,6 +21,8 @@ from telethon.errors import (
     UserAlreadyParticipantError,
 )
 from telethon.sessions import StringSession
+from telethon.tl.functions.messages import SendReactionRequest
+from telethon.tl.types import ReactionEmoji
 
 API_ID = int(os.environ.get("TG_API_ID") or 28039994)
 API_HASH = (os.environ.get("TG_API_HASH") or "00877cdcd706564a4de6abf7f7d64349").strip()
@@ -28,6 +31,7 @@ PORT = int(os.environ.get("PORT") or 8080)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SESSIONS_FILE = os.path.join(BASE_DIR, "tg_accounts.json")
 STATE_FILE = os.path.join(BASE_DIR, "tg_state.json")
+USERBOT_FILE = os.path.join(BASE_DIR, "userbot_state.json")
 
 app = Flask(__name__)
 
@@ -41,7 +45,92 @@ auth_status = "آماده ورود شماره تلگرام"
 
 jobs = []
 job_seq = 1
+responders = []
+resp_seq = 1
 server_logs = []
+hooked_clients = set()
+
+userbot_data = {
+    "enabled": False,
+    "owners": [],
+    "spam_texts": [],
+    "spam_delay": 0.2,
+    "target_texts": [
+        "You are absolute trash, nobody likes you.",
+        "Keep talking, your stupidity is entertaining.",
+    ],
+    "targets": [],
+    "friends": [],
+    "enemy_targets": [],
+    "enemy_texts": ["Get lost!", "Leave me alone, idiot."],
+    "friend_texts": [
+        "You're an amazing friend, stay awesome!",
+        "Proud to have a loyal friend like you",
+    ],
+    "current_emoji": "🎯",
+    "reaction_users": [],
+    "target_reaction": "🔥",
+    "reply_texts": ["Hello", "Welcome"],
+}
+ub_active_spams = {}
+ub_active_tofans = {}
+ub_active_replies = {}
+
+HELP_TEXT = """𝙈𝙀𝙉𝙐 / 𝙃𝙀𝙇𝙋 🔥
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+𝙎𝙥𝙖𝙢 : 📤
+`addspam` [text]
+`delspam` [number]
+`listspam`
+`settimespam` [seconds]
+`start` [count] [delay]
+`stopspam`
+
+𝙏𝙖𝙧𝙜𝙚𝙩 : 🎯
+`targed`
+`deltarged` [number]
+`listtarged`
+`setemoji` [emoji]
+`tofan` [count] [delay]
+`stoptofan`
+
+𝙍𝙚𝙥𝙡𝙮 : ⚠️
+`reply` [count] [delay]
+`stopreply`
+`textreply` [text]
+`listtextreply`
+`deltextreply` [number]
+
+𝙀𝙣𝙚𝙢𝙮 : 🧌
+`enemy`
+`listenemy`
+`textenemy` [text]
+`enemyremove`
+`clearenemytexts`
+
+𝙁𝙧𝙞𝙚𝙣𝙙 : 💞
+`friend`
+`listfriend`
+`textfriend` [text]
+`friendremove`
+`clearfriendtexts`
+
+𝙍𝙚𝙖𝙘𝙩𝙞𝙤𝙣 : ✍
+`listreaction`
+`addreaction` [emoji]
+`addname`
+`stopreaction`
+
+𝙊𝙬𝙣𝙚𝙧 : 👨‍💻
+`addowner`
+`listowner`
+`ownerremove`
+
+𝙂𝙚𝙣𝙚𝙧𝙖𝙡 : 📊
+`stats`
+`ping`
+`help` / `منو`"""
 
 
 def add_log(msg: str) -> None:
@@ -161,16 +250,26 @@ def load_accounts_disk() -> None:
         pass
 
 
-def save_jobs_disk() -> None:
+def save_state_disk() -> None:
     try:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"job_seq": job_seq, "jobs": jobs}, f, ensure_ascii=False, indent=2)
+            json.dump(
+                {
+                    "job_seq": job_seq,
+                    "jobs": jobs,
+                    "resp_seq": resp_seq,
+                    "responders": responders,
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
     except OSError:
         pass
 
 
-def load_jobs_disk() -> None:
-    global job_seq
+def load_state_disk() -> None:
+    global job_seq, resp_seq
     if not os.path.exists(STATE_FILE):
         return
     try:
@@ -178,13 +277,47 @@ def load_jobs_disk() -> None:
             d = json.load(f)
         if isinstance(d, dict):
             job_seq = int(d.get("job_seq") or 1)
+            resp_seq = int(d.get("resp_seq") or 1)
             for item in d.get("jobs") or []:
                 if isinstance(item, dict):
                     item["running"] = False
                     item["heal_state"] = "متوقف"
                     jobs.append(item)
+            for item in d.get("responders") or []:
+                if isinstance(item, dict):
+                    responders.append(item)
     except Exception:
         pass
+
+
+def save_userbot_disk() -> None:
+    try:
+        with open(USERBOT_FILE, "w", encoding="utf-8") as f:
+            json.dump(userbot_data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def load_userbot_disk() -> None:
+    if not os.path.exists(USERBOT_FILE):
+        return
+    try:
+        with open(USERBOT_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            for k, v in d.items():
+                if k in userbot_data:
+                    userbot_data[k] = v
+    except Exception:
+        pass
+
+
+def split_multi_texts(raw: str):
+    s = str(raw or "").strip()
+    if not s:
+        return []
+    parts = [p.strip() for p in re.split(r"\n?\|\|\|\n?", s) if p.strip()]
+    return parts if parts else [s]
 
 
 def parse_target(raw):
@@ -257,6 +390,401 @@ def run_coro(coro, timeout=35):
         return {"ok": False, "msg": f"خطا: {e}"}
 
 
+async def attach_event_handlers(c: TelegramClient, acc_key: str):
+    if acc_key in hooked_clients:
+        return
+    hooked_clients.add(acc_key)
+
+    @c.on(events.NewMessage)
+    async def on_new_msg(event):
+        if not event.raw_text and not event.media:
+            return
+
+        sender_id = event.sender_id
+        chat_id = event.chat_id
+        is_out = bool(event.out)
+        text = (event.raw_text or "").strip()
+        lower = text.lower()
+
+        # ---------- 1) سیستم پاسخگو (فقط در مقصد مشخص‌شده و فقط برای کاربر شناسایی‌شده) ----------
+        if not userbot_data.get("enabled") and not is_out and sender_id is not None:
+            for r in list(responders):
+                if not r.get("active"):
+                    continue
+                if int(r.get("target_user_id") or 0) != int(sender_id):
+                    continue
+                dest_peer = r.get("dest_peer")
+                if dest_peer is None or str(chat_id) != str(dest_peer):
+                    continue
+
+                max_cnt = min(10, max(1, int(r.get("max_count") or 10)))
+                sent_cnt = int(r.get("sent_count") or 0)
+                if sent_cnt >= max_cnt:
+                    continue
+
+                r_texts = r.get("texts") or []
+                if not r_texts:
+                    continue
+
+                delay_sec = max(0.001, float(r.get("delay_sec") or 0.001))
+
+                async def fire_responder(resp_obj, msg_obj, d_sec, t_list, m_cap):
+                    await asyncio.sleep(d_sec)
+                    if not resp_obj.get("active"):
+                        return
+                    cur_s = int(resp_obj.get("sent_count") or 0)
+                    if cur_s >= m_cap:
+                        return
+                    idx = int(resp_obj.get("m_idx") or 0) % len(t_list)
+                    resp_obj["m_idx"] = int(resp_obj.get("m_idx") or 0) + 1
+                    resp_obj["sent_count"] = cur_s + 1
+                    try:
+                        await c.send_message(msg_obj.chat_id, str(t_list[idx]), reply_to=msg_obj.id)
+                        save_state_disk()
+                    except Exception:
+                        pass
+
+                asyncio.create_task(fire_responder(r, event, delay_sec, r_texts, max_cnt))
+
+        # ---------- 2) حالت روشن بودن ربات (سلف‌بات روی اکانت) ----------
+        if not userbot_data.get("enabled"):
+            return
+
+        owners = set(int(x) for x in (userbot_data.get("owners") or []) if str(x).isdigit())
+        is_auth = is_out or (sender_id is not None and int(sender_id) in owners)
+
+        if sender_id is not None and not is_out and int(sender_id) not in owners:
+            if int(sender_id) in userbot_data.get("friends", []) and userbot_data.get("friend_texts"):
+                try:
+                    await event.reply(random.choice(userbot_data["friend_texts"]))
+                except Exception:
+                    pass
+            if int(sender_id) in userbot_data.get("enemy_targets", []) and userbot_data.get("enemy_texts"):
+                try:
+                    await event.reply(random.choice(userbot_data["enemy_texts"]))
+                except Exception:
+                    pass
+            if int(sender_id) in userbot_data.get("reaction_users", []) and userbot_data.get("target_reaction"):
+                try:
+                    peer = await event.get_input_chat()
+                    await c(
+                        SendReactionRequest(
+                            peer=peer,
+                            msg_id=event.id,
+                            reaction=[ReactionEmoji(emoticon=userbot_data["target_reaction"])],
+                        )
+                    )
+                except Exception:
+                    pass
+
+        if not is_auth or not text:
+            return
+
+        async def get_replied_uid():
+            if not event.is_reply:
+                return None
+            rm = await event.get_reply_message()
+            return rm.sender_id if rm else None
+
+        if lower in ["help", "panel", ".help", "منو", "manu"]:
+            await event.reply(HELP_TEXT)
+            return
+
+        if lower == "ping":
+            t0 = time.perf_counter()
+            m = await event.reply("🌐 **Pinging...**")
+            ms = round((time.perf_counter() - t0) * 1000, 2)
+            await m.edit(f"🌐 **Ping:** `{ms}ms`")
+            return
+
+        if lower == "stats":
+            await event.reply(
+                f"📊 **STATS**\n"
+                f"👥 **Owners:** {len(userbot_data['owners'])}\n"
+                f"🎯 **Targets:** {len(userbot_data['targets'])}\n"
+                f"💞 **Friends:** {len(userbot_data['friends'])}\n"
+                f"🧌 **Enemies:** {len(userbot_data['enemy_targets'])}\n"
+                f"✍️ **Reactions:** {len(userbot_data['reaction_users'])}\n"
+                f"📤 **Spams:** {len(userbot_data['spam_texts'])}"
+            )
+            return
+
+        if lower.startswith("addspam"):
+            payload = text.partition(" ")[2].strip()
+            if payload:
+                userbot_data["spam_texts"].append(payload)
+                save_userbot_disk()
+                await event.reply(f"✅ **Added.** Total: {len(userbot_data['spam_texts'])}")
+            return
+
+        if lower.startswith("delspam"):
+            parts = text.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                idx = int(parts[1]) - 1
+                if 0 <= idx < len(userbot_data["spam_texts"]):
+                    userbot_data["spam_texts"].pop(idx)
+                    save_userbot_disk()
+                    await event.reply("🗑️ **Deleted.**")
+            return
+
+        if lower == "listspam":
+            body = "\n".join(f"{i}. {t}" for i, t in enumerate(userbot_data["spam_texts"], 1)) or "Empty"
+            await event.reply(f"📋 **Spam List:**\n{body}")
+            return
+
+        if lower.startswith("settimespam"):
+            parts = text.split()
+            if len(parts) == 2:
+                try:
+                    userbot_data["spam_delay"] = float(parts[1])
+                    save_userbot_disk()
+                    await event.reply(f"⏱️ **Delay set to {userbot_data['spam_delay']}s.**")
+                except ValueError:
+                    pass
+            return
+
+        if lower.startswith("start") and not lower.startswith("starttofan"):
+            if not userbot_data["spam_texts"]:
+                await event.reply("⚠️ **No spam texts.**")
+                return
+            parts = text.split()
+            cnt = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 10
+            dly = float(parts[2]) if len(parts) >= 3 and parts[2].replace(".", "", 1).isdigit() else userbot_data["spam_delay"]
+            ub_active_spams[chat_id] = True
+            await event.reply(f"🚀 **Started!** Count: {cnt} | Delay: {dly}s")
+
+            async def ub_spam():
+                s_cnt = 0
+                while s_cnt < cnt and ub_active_spams.get(chat_id, False):
+                    try:
+                        await c.send_message(chat_id, random.choice(userbot_data["spam_texts"]))
+                        s_cnt += 1
+                        if dly > 0:
+                            await asyncio.sleep(dly)
+                    except Exception:
+                        await asyncio.sleep(0.05)
+                ub_active_spams[chat_id] = False
+
+            asyncio.create_task(ub_spam())
+            return
+
+        if lower in ["stopspam", "stop"]:
+            ub_active_spams[chat_id] = False
+            ub_active_tofans[chat_id] = False
+            ub_active_replies[chat_id] = False
+            await event.reply("⛔ **Stopped.**")
+            return
+
+        if lower.startswith("textreply"):
+            payload = text.partition(" ")[2].strip()
+            if payload:
+                userbot_data["reply_texts"].append(payload)
+                save_userbot_disk()
+                await event.reply(f"✅ **Reply text added.** Total: {len(userbot_data['reply_texts'])}")
+            return
+
+        if lower == "listtextreply":
+            body = "\n".join(f"{i}. {t}" for i, t in enumerate(userbot_data["reply_texts"], 1)) or "Empty"
+            await event.reply(f"💬 **Reply Texts:**\n{body}")
+            return
+
+        if lower.startswith("deltextreply"):
+            parts = text.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                idx = int(parts[1]) - 1
+                if 0 <= idx < len(userbot_data["reply_texts"]):
+                    userbot_data["reply_texts"].pop(idx)
+                    save_userbot_disk()
+                    await event.reply("🗑️ **Deleted.**")
+            return
+
+        if lower.startswith("reply") and event.is_reply:
+            rm = await event.get_reply_message()
+            parts = text.split()
+            cnt = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 10
+            dly = float(parts[2]) if len(parts) >= 3 and parts[2].replace(".", "", 1).isdigit() else 1.0
+            ub_active_replies[chat_id] = True
+            await event.reply(f"🔄 **Reply started!** Count: {cnt} | Delay: {dly}s")
+
+            async def ub_rep():
+                r_cnt = 0
+                while r_cnt < cnt and ub_active_replies.get(chat_id, False):
+                    try:
+                        txt = random.choice(userbot_data["reply_texts"]) if userbot_data["reply_texts"] else "Auto Reply"
+                        await c.send_message(chat_id, txt, reply_to=rm.id)
+                        r_cnt += 1
+                        if dly > 0:
+                            await asyncio.sleep(dly)
+                    except Exception:
+                        await asyncio.sleep(0.05)
+                ub_active_replies[chat_id] = False
+
+            asyncio.create_task(ub_rep())
+            return
+
+        if lower == "stopreply":
+            ub_active_replies[chat_id] = False
+            await event.reply("⛔ **Reply stopped.**")
+            return
+
+        if lower in ["targed", "target"]:
+            tid = await get_replied_uid()
+            if tid and tid not in userbot_data["targets"]:
+                userbot_data["targets"].append(tid)
+                save_userbot_disk()
+                await event.reply("🎯 **Target added.**")
+            return
+
+        if lower == "listtarged":
+            body = "\n".join(f"{i}. `{tid}`" for i, tid in enumerate(userbot_data["targets"], 1)) or "Empty"
+            await event.reply(f"🎯 **Targets:**\n{body}")
+            return
+
+        if lower.startswith("setemoji"):
+            parts = text.split(maxsplit=1)
+            if len(parts) >= 2:
+                userbot_data["current_emoji"] = parts[1].strip()
+                save_userbot_disk()
+                await event.reply(f"✅ **Emoji:** {userbot_data['current_emoji']}")
+            return
+
+        if lower.startswith("tofan") and userbot_data["targets"]:
+            parts = text.split()
+            cnt = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 10
+            dly = float(parts[2]) if len(parts) >= 3 and parts[2].replace(".", "", 1).isdigit() else 0.1
+            ub_active_tofans[chat_id] = True
+            emj = userbot_data["current_emoji"]
+            await event.reply(f"🎯 **Tofan started!** Count: {cnt} | Delay: {dly}s")
+
+            async def ub_tof():
+                t_cnt = 0
+                while t_cnt < cnt and ub_active_tofans.get(chat_id, False):
+                    try:
+                        txt = random.choice(userbot_data["target_texts"])
+                        mentions = "".join(f"[{emj}](tg://user?id={tid})" for tid in userbot_data["targets"])
+                        await c.send_message(chat_id, f"{txt}\n\n{mentions}")
+                        t_cnt += 1
+                        if dly > 0:
+                            await asyncio.sleep(dly)
+                    except Exception:
+                        await asyncio.sleep(0.05)
+                ub_active_tofans[chat_id] = False
+
+            asyncio.create_task(ub_tof())
+            return
+
+        if lower == "stoptofan":
+            ub_active_tofans[chat_id] = False
+            await event.reply("⛔ **Tofan stopped.**")
+            return
+
+        if lower == "enemy":
+            tid = await get_replied_uid()
+            if tid and tid not in userbot_data["enemy_targets"]:
+                userbot_data["enemy_targets"].append(tid)
+                save_userbot_disk()
+                await event.reply("🧌 **Enemy added.**")
+            return
+
+        if lower == "listenemy":
+            await event.reply("🧌 **Enemies:**\n" + ("\n".join(map(str, userbot_data["enemy_targets"])) or "Empty"))
+            return
+
+        if lower.startswith("textenemy"):
+            p = text.partition(" ")[2].strip()
+            if p:
+                userbot_data["enemy_texts"].append(p)
+                save_userbot_disk()
+                await event.reply("✅ **Enemy text added.**")
+            return
+
+        if lower == "clearenemytexts":
+            userbot_data["enemy_texts"] = []
+            save_userbot_disk()
+            await event.reply("🧹 **Enemy texts cleared.**")
+            return
+
+        if lower == "enemyremove":
+            tid = await get_replied_uid()
+            if tid in userbot_data["enemy_targets"]:
+                userbot_data["enemy_targets"].remove(tid)
+                save_userbot_disk()
+                await event.reply("🗑️ **Enemy removed.**")
+            return
+
+        if lower == "friend":
+            tid = await get_replied_uid()
+            if tid and tid not in userbot_data["friends"]:
+                userbot_data["friends"].append(tid)
+                save_userbot_disk()
+                await event.reply("💞 **Friend added.**")
+            return
+
+        if lower == "listfriend":
+            await event.reply("💞 **Friends:**\n" + ("\n".join(map(str, userbot_data["friends"])) or "Empty"))
+            return
+
+        if lower.startswith("textfriend"):
+            p = text.partition(" ")[2].strip()
+            if p:
+                userbot_data["friend_texts"].append(p)
+                save_userbot_disk()
+                await event.reply("✅ **Friend text added.**")
+            return
+
+        if lower == "clearfriendtexts":
+            userbot_data["friend_texts"] = []
+            save_userbot_disk()
+            await event.reply("🧹 **Friend texts cleared.**")
+            return
+
+        if lower == "friendremove":
+            tid = await get_replied_uid()
+            if tid in userbot_data["friends"]:
+                userbot_data["friends"].remove(tid)
+                save_userbot_disk()
+                await event.reply("🗑️ **Friend removed.**")
+            return
+
+        if lower == "listreaction":
+            await event.reply(f"✍️ **Current:** {userbot_data['target_reaction']}")
+            return
+
+        if lower.startswith("addreaction"):
+            parts = text.split(maxsplit=1)
+            if len(parts) >= 2:
+                userbot_data["target_reaction"] = parts[1].strip()
+                save_userbot_disk()
+                await event.reply(f"✅ **Reaction:** {userbot_data['target_reaction']}")
+            return
+
+        if lower == "addname":
+            tid = await get_replied_uid()
+            if tid and tid not in userbot_data["reaction_users"]:
+                userbot_data["reaction_users"].append(tid)
+                save_userbot_disk()
+                await event.reply("✍️ **Reaction user added.**")
+            return
+
+        if lower == "stopreaction":
+            userbot_data["reaction_users"] = []
+            save_userbot_disk()
+            await event.reply("⛔ **Reactions cleared.**")
+            return
+
+        if lower in ["addowner", "addowmer"]:
+            tid = await get_replied_uid()
+            if tid and tid not in userbot_data["owners"]:
+                userbot_data["owners"].append(tid)
+                save_userbot_disk()
+                await event.reply(f"👑 **Owner added:** `{tid}`")
+            return
+
+        if lower == "listowner":
+            await event.reply("👨‍💻 **Owners:**\n" + ("\n".join(map(str, userbot_data["owners"])) or "Empty"))
+            return
+
+
 async def get_or_connect_client(acc_key: str, session_str: str = "", force_reconnect: bool = False):
     global clients
     cur = clients.get(acc_key)
@@ -264,6 +792,7 @@ async def get_or_connect_client(acc_key: str, session_str: str = "", force_recon
         try:
             if not cur.is_connected():
                 await cur.connect()
+            await attach_event_handlers(cur, acc_key)
             return cur
         except Exception:
             pass
@@ -276,6 +805,7 @@ async def get_or_connect_client(acc_key: str, session_str: str = "", force_recon
 
     c = build_tg_client(session_str)
     await c.connect()
+    await attach_event_handlers(c, acc_key)
     clients[acc_key] = c
     return c
 
@@ -314,11 +844,14 @@ async def restore_all_sessions():
                     me = await c.get_me()
                     if me:
                         a["name"] = f"{me.first_name or ''} {me.last_name or ''}".strip() or a.get("phone") or k
+                        if int(me.id) not in userbot_data["owners"]:
+                            userbot_data["owners"].append(int(me.id))
                     a["kicked"] = False
                     add_log(f"Restored account: {a.get('name')} ({a.get('phone')})")
             except Exception as e:
                 add_log(f"Restore failed for {k}: {e}")
     save_accounts_disk()
+    save_userbot_disk()
     act = get_active_acc()
     if act:
         auth_status = f"اکانت فعال: {act.get('name') or act.get('phone')}"
@@ -421,6 +954,9 @@ async def do_verify_code(code: str, password: str = ""):
             or getattr(me, "username", "")
             or phone
         )
+        if me and int(me.id) not in userbot_data["owners"]:
+            userbot_data["owners"].append(int(me.id))
+            save_userbot_disk()
 
         for a in accounts:
             if a.get("key") == acc_key:
@@ -431,6 +967,7 @@ async def do_verify_code(code: str, password: str = ""):
                 break
 
         clients[acc_key] = c
+        await attach_event_handlers(c, acc_key)
         pending_auth.pop(acc_key, None)
         active_acc_key = acc_key
         save_accounts_disk()
@@ -444,6 +981,49 @@ async def do_verify_code(code: str, password: str = ""):
     except Exception as e:
         auth_status = f"خطا در تایید کد: {e}"
         return {"ok": False, "msg": auth_status}
+
+
+async def do_identify_user(query_raw: str, acc_key: str = ""):
+    target_key = resolve_acc_key(acc_key)
+    if not target_key or not await is_acc_logged_in(target_key):
+        return {"ok": False, "msg": "اکانت متصل نیست."}
+    c = clients.get(target_key)
+    raw = str(query_raw or "").strip().replace("\u200f", "").replace("\u200e", "")
+    if not raw:
+        return {"ok": False, "msg": "لینک پیام، نام کاربری یا آیدی عددی را وارد کنید."}
+
+    try:
+        src_chat, msg_id = parse_msg_link(raw)
+        if src_chat and int(msg_id or 0) > 0:
+            peer = parse_target(src_chat)
+            if isinstance(peer, str):
+                peer = peer.strip()
+            ent_chat = await c.get_entity(peer)
+            msg = await c.get_messages(ent_chat, ids=int(msg_id))
+            if isinstance(msg, list):
+                msg = msg[0] if msg else None
+            if msg is None or not getattr(msg, "sender_id", None):
+                return {"ok": False, "msg": "کاربر فرستنده پیام در این لینک پیدا نشد."}
+            uid = int(msg.sender_id)
+            u_ent = await c.get_entity(uid)
+            uname = f"{getattr(u_ent, 'first_name', '') or ''} {getattr(u_ent, 'last_name', '') or ''}".strip() or getattr(u_ent, "username", "") or str(uid)
+            return {"ok": True, "user_id": uid, "user_name": uname, "msg": f"کاربر شناسایی شد: {uname} ({uid})"}
+
+        if raw.lstrip("-").isdigit():
+            uid = int(raw)
+            u_ent = await c.get_entity(uid)
+            uname = f"{getattr(u_ent, 'first_name', '') or ''} {getattr(u_ent, 'last_name', '') or ''}".strip() or getattr(u_ent, "username", "") or str(uid)
+            return {"ok": True, "user_id": int(getattr(u_ent, "id", uid)), "user_name": uname, "msg": f"کاربر شناسایی شد: {uname} ({uid})"}
+
+        uname_q = raw[1:].strip() if raw.startswith("@") else raw
+        u_ent = await c.get_entity(uname_q)
+        uid = int(getattr(u_ent, "id", 0) or 0)
+        if uid <= 0:
+            return {"ok": False, "msg": "کاربر پیدا نشد."}
+        uname = f"{getattr(u_ent, 'first_name', '') or ''} {getattr(u_ent, 'last_name', '') or ''}".strip() or getattr(u_ent, "username", "") or str(uid)
+        return {"ok": True, "user_id": uid, "user_name": uname, "msg": f"کاربر شناسایی شد: {uname} ({uid})"}
+    except Exception as e:
+        return {"ok": False, "msg": f"خطا در شناسایی کاربر: {e}"}
 
 
 async def do_get_groups(kind: str, acc_key: str = ""):
@@ -600,6 +1180,12 @@ async def do_remote_join_all(link_raw: str):
 async def job_worker(job):
     acc_key = job.get("acc_key") or ""
     while job in jobs:
+        if userbot_data.get("enabled"):
+            job["running"] = False
+            job["heal_state"] = "متوقف (ربات روشن است)"
+            await asyncio.sleep(0.5)
+            continue
+
         if not job.get("running"):
             await asyncio.sleep(0.25)
             continue
@@ -608,7 +1194,7 @@ async def job_worker(job):
         if max_c > 0 and int(job.get("ok") or 0) >= max_c:
             job["running"] = False
             job["heal_state"] = "تمام شد"
-            save_jobs_disk()
+            save_state_disk()
             continue
 
         try:
@@ -740,11 +1326,18 @@ def api_del_account():
         clients.pop(rkey, None)
         pending_auth.pop(rkey, None)
         jobs[:] = [j for j in jobs if j.get("acc_key") != rkey]
-        save_jobs_disk()
+        save_state_disk()
     active_acc_key = accounts[0]["key"] if accounts else ""
     auth_status = f"اکانت فعال: {accounts[0].get('name') or accounts[0].get('phone')}" if accounts else "آماده ورود شماره تلگرام"
     save_accounts_disk()
     return jsonify({"ok": True, "active_acc_key": active_acc_key, "auth_msg": auth_status})
+
+
+@app.route("/api/identify_user")
+def api_identify_user():
+    q = (request.args.get("query") or "").strip()
+    acc_key = resolve_acc_key(request.args.get("acc_key") or "")
+    return jsonify(run_coro(do_identify_user(q, acc_key=acc_key), timeout=25))
 
 
 @app.route("/api/groups")
@@ -776,6 +1369,9 @@ def api_remote_join_all():
 @app.route("/api/add_job")
 def api_add_job():
     global job_seq
+    if userbot_data.get("enabled"):
+        return jsonify({"ok": False, "msg": "ربات روشن است؛ ابتدا ربات را خاموش کنید."})
+
     acc_key = resolve_acc_key(request.args.get("acc_key") or "")
     if not acc_key or not run_coro(is_acc_logged_in(acc_key), timeout=20):
         return jsonify({"ok": False, "msg": "اکانت انتخاب‌شده متصل نیست."})
@@ -785,7 +1381,7 @@ def api_add_job():
         mode = "spam"
 
     targets = [t.strip() for t in re.split(r"[,\n]+", request.args.get("targets") or "") if t.strip()]
-    texts = [t.strip() for t in re.split(r"\n?\|\|\|\n?", request.args.get("texts") or request.args.get("payload") or "") if t.strip()]
+    texts = split_multi_texts(request.args.get("texts") or request.args.get("payload") or "")
     link = (request.args.get("link") or "").strip()
     delay = float(request.args.get("delay_sec") or 1.5)
     max_count = int(request.args.get("max_count") or 0)
@@ -823,10 +1419,98 @@ def api_add_job():
     }
     job_seq += 1
     jobs.append(job)
-    save_jobs_disk()
+    save_state_disk()
     asyncio.run_coroutine_threadsafe(job_worker(job), loop)
     add_log(f"Started job #{job['id']} ({mode}) on {label}")
     return jsonify({"ok": True, "msg": f"تسک #{job['id']} روی اکانت «{label}» شروع شد."})
+
+
+@app.route("/api/add_responder")
+def api_add_responder():
+    global resp_seq
+    if userbot_data.get("enabled"):
+        return jsonify({"ok": False, "msg": "ربات روشن است؛ ابتدا ربات را خاموش کنید."})
+
+    acc_key = resolve_acc_key(request.args.get("acc_key") or "")
+    if not acc_key or not run_coro(is_acc_logged_in(acc_key), timeout=20):
+        return jsonify({"ok": False, "msg": "اکانت متصل نیست."})
+
+    uid = int(request.args.get("user_id") or 0)
+    uname = (request.args.get("user_name") or str(uid)).strip()
+    dest_raw = (request.args.get("dest") or "").strip()
+    texts = split_multi_texts(request.args.get("texts") or "")
+    delay_sec = max(0.001, float(request.args.get("delay_sec") or 0.001))
+    max_count = int(request.args.get("max_count") or 10)
+    if max_count > 10:
+        return jsonify({"ok": False, "msg": "تعداد در پاسخگو حداکثر ۱۰ می‌تواند باشد."})
+    max_count = max(1, max_count)
+
+    if uid <= 0:
+        return jsonify({"ok": False, "msg": "ابتدا کاربر را شناسایی و تایید کنید."})
+    if not dest_raw:
+        return jsonify({"ok": False, "msg": "مقصد (گروه یا شخصی) را انتخاب کنید."})
+    if not texts:
+        return jsonify({"ok": False, "msg": "حداقل یک متن پاسخگو وارد کنید."})
+
+    dest_peer = parse_target(dest_raw)
+    r = {
+        "id": str(resp_seq),
+        "acc_key": acc_key,
+        "acc_label": acc_label(acc_key),
+        "target_user_id": uid,
+        "target_user_name": uname,
+        "dest_raw": dest_raw,
+        "dest_peer": dest_peer,
+        "texts": texts,
+        "delay_sec": delay_sec,
+        "max_count": max_count,
+        "sent_count": 0,
+        "m_idx": 0,
+        "active": True,
+    }
+    resp_seq += 1
+    responders.append(r)
+    save_state_disk()
+    add_log(f"Responder #{r['id']} active for user {uname} ({uid}) in {dest_raw}")
+    return jsonify({"ok": True, "msg": f"پاسخگو #{r['id']} برای «{uname}» فعال شد."})
+
+
+@app.route("/api/responder_ctrl")
+def api_responder_ctrl():
+    rid = (request.args.get("id") or "").strip()
+    act = (request.args.get("act") or "").strip()
+    for r in responders:
+        if r["id"] == rid:
+            if act == "toggle":
+                r["active"] = not bool(r.get("active"))
+            elif act == "delete":
+                responders.remove(r)
+            break
+    save_state_disk()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/userbot_toggle")
+def api_userbot_toggle():
+    state_str = (request.args.get("state") or "").strip().lower()
+    enable = state_str in ("1", "true", "on")
+
+    if enable:
+        # تسک‌های در حال اجرا پاک می‌شوند تا به صورت دائم حذف بمانند
+        jobs[:] = [j for j in jobs if not j.get("running")]
+        save_state_disk()
+        userbot_data["enabled"] = True
+        save_userbot_disk()
+        add_log("Userbot mode turned ON; running tasks removed.")
+        return jsonify({"ok": True, "enabled": True, "msg": "ربات روشن شد؛ تسک‌های در حال اجرا حذف شدند و بخش‌ها قفل شدند."})
+
+    userbot_data["enabled"] = False
+    ub_active_spams.clear()
+    ub_active_tofans.clear()
+    ub_active_replies.clear()
+    save_userbot_disk()
+    add_log("Userbot mode turned OFF; panels unlocked.")
+    return jsonify({"ok": True, "enabled": False, "msg": "ربات خاموش شد و بخش‌ها باز شدند."})
 
 
 @app.route("/api/job_ctrl")
@@ -843,7 +1527,7 @@ def api_job_ctrl():
             elif act == "delete":
                 jobs.remove(j)
             break
-    save_jobs_disk()
+    save_state_disk()
     return jsonify({"ok": True})
 
 
@@ -875,14 +1559,17 @@ def api_state():
         "need_2fa": need_2fa,
         "auth_msg": auth_status,
         "active_acc_key": cur_key,
+        "userbot_enabled": bool(userbot_data.get("enabled")),
         "accounts": acc_out,
         "jobs": jobs,
+        "responders": responders,
         "server_logs": server_logs,
     })
 
 
 load_accounts_disk()
-load_jobs_disk()
+load_state_disk()
+load_userbot_disk()
 Thread(target=start_loop, daemon=True).start()
 
 if __name__ == "__main__":
